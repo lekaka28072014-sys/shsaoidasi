@@ -1,0 +1,209 @@
+-- ===== ДОПОЛНИТЕЛЬНОЕ СОСТОЯНИЕ ДЛЯ АНТИ-СПАМА И ПРИОРИТЕТОВ =====
+local RuntimeState = {
+	LastInteract = setmetatable({}, { __mode = "k" }),
+	InteractCooldown = 1.4
+}
+
+local function CanInteractWith(obj)
+	if not obj then
+		return false
+	end
+	local now = os.clock()
+	local last = RuntimeState.LastInteract[obj]
+	if last and (now - last) < RuntimeState.InteractCooldown then
+		return false
+	end
+	return true
+end
+
+local function MarkInteracted(obj)
+	if obj then
+		RuntimeState.LastInteract[obj] = os.clock()
+	end
+end
+
+local function SafeInteract(part, shouldTeleport)
+	if not part or not part.Parent or not CanInteractWith(part) then
+		return false
+	end
+
+	if shouldTeleport then
+		local moved = SafeTeleport(part.Position + Vector3.new(0, 3, 0))
+		if not moved and Settings.AntiTeleportBack then
+			return false
+		end
+	end
+
+	TriggerInteract(part)
+	MarkInteracted(part)
+	return true
+end
+
+-- Поиск ближайшего опасного Твистеда
+local function FindNearestThreat(rootPos)
+	local closestTwisted = nil
+	local closestDist = math.huge
+	local closestEffectiveRange = nil
+
+	for _, twisted in ipairs(FindTwisteds()) do
+		if twisted.root and twisted.root.Parent then
+			local dist = (twisted.root.Position - rootPos).Magnitude
+			local effectiveRange = Settings.AntiRange
+
+			if twisted.type == "Dessa" and Settings.AntiDessa then
+				effectiveRange = Settings.DessaRange
+			elseif twisted.type == "Dioda" and Settings.AntiDioda then
+				effectiveRange = Settings.DiodaRange
+			end
+
+			if dist <= effectiveRange and dist < closestDist then
+				closestDist = dist
+				closestTwisted = twisted
+				closestEffectiveRange = effectiveRange
+			end
+		end
+	end
+
+	return closestTwisted, closestDist, closestEffectiveRange
+end
+
+-- Защита от Твистедов: возвращает true, если активна угроза и нужно прервать фарм
+local function HandleTwistedDefense(char, root)
+	if not Settings.AntiTwisted then
+		return false
+	end
+
+	local threat, dist = FindNearestThreat(root.Position)
+	if not threat or not threat.root then
+		return false
+	end
+
+	-- 1. Прячемся в укрытие, если включено AutoHide
+	if Settings.AutoHide then
+		local shelters = FindShelters()
+		local nearestShelter = FindNearest(shelters, 999)
+		if nearestShelter then
+			local hid = SafeTeleport(nearestShelter.Position + Vector3.new(0, 3, 0))
+			if hid then
+				return true
+			end
+		end
+	end
+
+	-- 2. Запасной вариант (или основной при AutoRun): убегаем от угрозы
+	if Settings.AutoRun or Settings.AutoHide then
+		local awayDir = root.Position - threat.root.Position
+		if awayDir.Magnitude > 0.05 then
+			local flatAway = Vector3.new(awayDir.X, 0, awayDir.Z)
+			local runDir = flatAway.Magnitude > 0.05 and flatAway.Unit or awayDir.Unit
+			root.AssemblyLinearVelocity = runDir * 65 + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+		end
+		return true
+	end
+
+	return dist < 15
+end
+
+-- Авто-лечение (поиск лечебных объектов/предметов при низком HP)
+local function HandleAutoHeal(char, root)
+	if not Settings.AutoHeal then
+		return
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health >= humanoid.MaxHealth * 0.75 then
+		return
+	end
+
+	local healTargets = FindByKeywords({ "heal", "med", "bandage", "vit", "леч", "аптеч" })
+	local nearestHeal = FindNearest(healTargets, Settings.PickupRange + 25)
+	if nearestHeal and CanPickup(nearestHeal.Name) then
+		SafeInteract(nearestHeal, true)
+	end
+end
+
+-- Логика машин / генераторов
+local function HandleAutoMachine()
+	local machines = FindMachines()
+	local nearestMachine = FindNearest(machines, Settings.MachineRange)
+	if nearestMachine then
+		SafeInteract(nearestMachine, true)
+	end
+end
+
+-- Логика экспериментов (Containment / Ichor / Jailbreak / Rewire)
+local function HandleAutoExperiments()
+	if Settings.AutoContainment then
+		local cages = FindCages()
+		local twisteds = FindTwisteds()
+		for _, twisted in ipairs(twisteds) do
+			if twisted.root and twisted.root.Parent then
+				local nearestCage = FindNearest(cages, Settings.ExpRange)
+				if nearestCage then
+					local toCage = nearestCage.Position - twisted.root.Position
+					if toCage.Magnitude > 0.1 and CanInteractWith(twisted.model) then
+						if SafeTeleport(twisted.root.Position + toCage.Unit * 3) then
+							MarkInteracted(twisted.model)
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if Settings.AutoIchor then
+		local nearestFlask = FindNearest(FindIchorFlasks(), Settings.ExpRange)
+		if nearestFlask then
+			SafeInteract(nearestFlask, true)
+		end
+	end
+
+	if Settings.AutoJailbreak then
+		local nearestIchorling = FindNearest(FindIchorlings(), Settings.ExpRange)
+		if nearestIchorling then
+			SafeInteract(nearestIchorling, true)
+		end
+	end
+
+	if Settings.AutoRewire then
+		local nearestPanel = FindNearest(FindPanels(), Settings.ExpRange)
+		if nearestPanel then
+			SafeInteract(nearestPanel, true)
+		end
+	end
+end
+
+-- Логика подбора предметов
+local function HandleAutoPickup(root)
+	local items = FindItems()
+	for _, item in ipairs(items) do
+		if item and item.Parent and CanPickup(item.Name) and CanInteractWith(item) then
+			local dist = (item.Position - root.Position).Magnitude
+			if dist <= Settings.PickupRange then
+				TriggerInteract(item)
+				MarkInteracted(item)
+			end
+		end
+	end
+end
+
+-- Главный обработчик фарма (учитывает общий AutoFarm и отдельные флаги)
+local function StepFarming(char, root)
+	HandleAutoHeal(char, root)
+
+	local doPickup = Settings.AutoPickup or Settings.AutoFarm
+	local doMachines = Settings.AutoMachine or Settings.AutoFarm
+	local doExperiments = Settings.AutoExperiments
+
+	if doPickup then
+		HandleAutoPickup(root)
+	end
+
+	if doExperiments then
+		HandleAutoExperiments()
+	end
+
+	if doMachines then
+		HandleAutoMachine()
+	end
+end
